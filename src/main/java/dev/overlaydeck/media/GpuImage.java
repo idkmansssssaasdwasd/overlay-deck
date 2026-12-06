@@ -26,7 +26,6 @@ public final class GpuImage {
         this.id = Identifier.fromNamespaceAndPath("overlaydeck", "media/" + UUID.randomUUID());
         this.img = new NativeImage(w, h, true);
         this.tex = new DynamicTexture(() -> "overlaydeck media", img);
-        this.tex.setFilter(true, false); // smooth scaling (if this line fails to compile, delete it)
         Minecraft.getInstance().getTextureManager().register(id, tex);
     }
 
