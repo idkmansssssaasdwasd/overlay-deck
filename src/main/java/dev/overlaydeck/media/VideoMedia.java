@@ -1,212 +1,329 @@
 package dev.overlaydeck.media;
 
-import net.minecraft.resources.Identifier;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.nio.file.Path;
-import org.jcodec.api.FrameGrab;
-import org.jcodec.api.PictureWithMetadata;
-import org.jcodec.common.io.NIOUtils;
-import org.jcodec.common.io.SeekableByteChannel;
-import org.jcodec.common.model.ColorSpace;
-import org.jcodec.common.model.Picture;
+import net.minecraft.resources.Identifier;
+import org.bytedeco.ffmpeg.global.avutil;
+import org.bytedeco.javacv.FFmpegFrameGrabber;
+import org.bytedeco.javacv.Frame;
 
 /**
- * H.264 MP4 playback, video only (no audio), decoded with JCodec on a background thread.
- * The decoder thread converts YUV to ARGB into a spare buffer and hands it over; the render thread
- * only does the texture upload. Frames that are too late are dropped instead of stalling anything.
+ * Plays any video FFmpeg can open (MP4 / MOV / MKV / WebM / AVI ... with H.264, H.265, VP8, VP9, AV1, MPEG-4, ProRes ...).
+ * Decoding runs on its own thread; frames are converted to ARGB and uploaded on the render thread in {@link #tick()}.
+ * Audio is ignored.
  */
 public final class VideoMedia extends Media {
-    private static final int MAX_DIM = 1280; // decode output is subsampled to at most this wide/tall
+   private static final int MAX_DIM = 1280;
+   private final Path path;
+   private final Thread thread;
+   private final Object lock = new Object();
+   private volatile boolean closed;
+   private volatile boolean eof;
+   private volatile String error;
+   private volatile boolean paused;
+   private volatile boolean suspended;
+   private volatile boolean loop;
+   private volatile double speed;
+   private volatile double seekReq = -1.0;
+   private volatile double position;
+   private volatile double duration;
+   private volatile int outW;
+   private volatile int outH;
+   private int[] front;
+   private int[] spare;
+   private boolean fresh;
+   private GpuImage gpu;
 
-    private final Path path;
-    private final Thread thread;
-    private final Object lock = new Object();
+   public VideoMedia(Path path, boolean loop, double speed, boolean startPaused) {
+      this.path = path;
+      this.loop = loop;
+      this.speed = speed;
+      this.paused = startPaused;
+      this.thread = new Thread(this::run, "OverlayDeck-Video");
+      this.thread.setDaemon(true);
+      this.thread.start();
+   }
 
-    private volatile boolean closed, eof;
-    private volatile String error;
-    private volatile boolean paused, suspended, loop;
-    private volatile double speed;
-    private volatile double seekReq = -1;
-    private volatile double position, duration;
-    private volatile int outW, outH;
+   @Override
+   public boolean isVideo() {
+      return true;
+   }
 
-    private int[] front, spare; // guarded by lock
-    private boolean fresh;      // guarded by lock
+   public boolean playing() {
+      return !this.paused && !this.eof;
+   }
 
-    private GpuImage gpu; // render thread only
+   public void play() {
+      if (this.eof) {
+         this.seek(0.0);
+      }
 
-    public VideoMedia(Path path, boolean loop, double speed, boolean startPaused) {
-        this.path = path;
-        this.loop = loop;
-        this.speed = speed;
-        this.paused = startPaused;
-        this.thread = new Thread(this::run, "OverlayDeck-Video");
-        this.thread.setDaemon(true);
-        this.thread.start();
-    }
+      this.paused = false;
+   }
 
-    // ---------- controls (render thread) ----------
-    @Override public boolean isVideo() { return true; }
-    public boolean playing() { return !paused && !eof; }
-    public void play() { if (eof) seek(0); paused = false; }
-    public void pause() { paused = true; }
-    public void togglePlay() { if (playing()) pause(); else play(); }
-    public void seek(double sec) { seekReq = Math.max(0, sec); }
-    public void setLoop(boolean l) { loop = l; }
-    public void setSpeed(double s) { speed = s; }
-    public double position() { return position; }
-    public double duration() { return duration; }
-    public String error() { return error; }
-    @Override public void setSuspended(boolean s) { suspended = s; }
+   public void pause() {
+      this.paused = true;
+   }
 
-    @Override public int width() { return outW; }
-    @Override public int height() { return outH; }
-    @Override public Identifier texture() { return gpu == null ? null : gpu.id; }
+   public void togglePlay() {
+      if (this.playing()) {
+         this.pause();
+      } else {
+         this.play();
+      }
+   }
 
-    @Override
-    public void tick() {
-        int[] f;
-        int fw, fh;
-        synchronized (lock) {
-            if (!fresh) return;
-            f = front;
-            front = null;
-            fresh = false;
-            fw = outW;
-            fh = outH;
-        }
-        if (f == null) return;
-        if (gpu == null || gpu.width != fw || gpu.height != fh) {
-            if (gpu != null) gpu.close();
-            gpu = new GpuImage(fw, fh);
-        }
-        gpu.upload(f);
-        synchronized (lock) {
-            if (spare == null) spare = f; // recycle buffer
-        }
-    }
+   public void seek(double sec) {
+      this.seekReq = Math.max(0.0, sec);
+   }
 
-    @Override
-    public void close() {
-        closed = true;
-        thread.interrupt();
-        if (gpu != null) gpu.close();
-        gpu = null;
-    }
+   public void setLoop(boolean l) {
+      this.loop = l;
+   }
 
-    // ---------- decoder thread ----------
-    private void run() {
-        SeekableByteChannel ch = null;
-        try {
-            ch = NIOUtils.readableChannel(path.toFile());
-            FrameGrab grab = FrameGrab.createFrameGrab(ch);
-            duration = grab.getVideoTrack().getMeta().getTotalDuration();
+   public void setSpeed(double s) {
+      this.speed = s;
+   }
 
-            double clock = 0;
-            long last = System.nanoTime();
-            boolean showNext = true; // always decode+show one frame, even when paused (first frame / after seek)
-            PictureWithMetadata pending = null;
+   public double position() {
+      return this.position;
+   }
 
-            while (!closed) {
-                double s = seekReq;
-                if (s >= 0) {
-                    seekReq = -1;
-                    grab.seekToSecondPrecise(Math.min(s, Math.max(0, duration - 0.05)));
-                    clock = s;
-                    pending = null;
-                    showNext = true;
-                    eof = false;
-                    last = System.nanoTime();
-                }
-                long now = System.nanoTime();
-                boolean playing = !paused && !suspended && !eof;
-                if (playing) clock += (now - last) / 1e9 * speed;
-                last = now;
-                if (!playing && !showNext) {
-                    Thread.sleep(15);
-                    continue;
-                }
+   public double duration() {
+      return this.duration;
+   }
 
-                if (pending == null) {
-                    pending = grab.getNativeFrameWithMetadata();
-                    if (pending == null) { // end of stream
-                        if (loop) {
-                            grab.seekToSecondPrecise(0);
-                            clock = 0;
-                            last = System.nanoTime();
-                            showNext = true;
-                        } else {
-                            eof = true;
-                            paused = true;
-                            position = duration;
-                        }
-                        continue;
-                    }
-                }
+   public String error() {
+      return this.error;
+   }
 
-                double pts = pending.getTimestamp();
-                if (!showNext && pts > clock) { // not due yet
-                    Thread.sleep((long) Math.min(10, Math.max(1, (pts - clock) * 1000 / Math.max(0.1, speed))));
-                    continue;
-                }
-                boolean tooLate = !showNext && (clock - pts) > 0.2; // drop instead of falling further behind
-                if (!tooLate) publish(pending.getPicture());
-                position = pts;
-                pending = null;
-                showNext = false;
+   @Override
+   public void setSuspended(boolean s) {
+      this.suspended = s;
+   }
+
+   @Override
+   public int width() {
+      return this.outW;
+   }
+
+   @Override
+   public int height() {
+      return this.outH;
+   }
+
+   @Override
+   public Identifier texture() {
+      return this.gpu == null ? null : this.gpu.id;
+   }
+
+   @Override
+   public void tick() {
+      int[] f;
+      int fw;
+      int fh;
+      synchronized (this.lock) {
+         if (!this.fresh) {
+            return;
+         }
+
+         f = this.front;
+         this.front = null;
+         this.fresh = false;
+         fw = this.outW;
+         fh = this.outH;
+      }
+
+      if (f != null) {
+         if (this.gpu == null || this.gpu.width != fw || this.gpu.height != fh) {
+            if (this.gpu != null) {
+               this.gpu.close();
             }
-        } catch (InterruptedException ignored) {
-            // closing
-        } catch (Throwable t) {
-            if (!closed) {
-                String m = t.getMessage();
-                error = "Cannot decode this video (this build plays H.264 MP4 only): "
-                        + t.getClass().getSimpleName() + (m == null ? "" : " - " + m);
+
+            this.gpu = new GpuImage(fw, fh);
+         }
+
+         this.gpu.upload(f);
+         synchronized (this.lock) {
+            if (this.spare == null) {
+               this.spare = f;
             }
-        } finally {
-            NIOUtils.closeQuietly(ch);
-        }
-    }
+         }
+      }
+   }
 
-    /** YUV420 (full range, BT.601) -> ARGB, subsampled so the longest side is <= MAX_DIM. */
-    private void publish(Picture pic) {
-        if (pic.getColor() != ColorSpace.YUV420J) throw new UnsupportedOperationException("unexpected colour space " + pic.getColor());
-        int cw = pic.getCroppedWidth(), chh = pic.getCroppedHeight();
-        int step = Math.max(1, (int) Math.ceil(Math.max(cw, chh) / (double) MAX_DIM));
-        int ow = cw / step, oh = chh / step;
-        int n = ow * oh;
+   @Override
+   public void close() {
+      this.closed = true;
+      this.thread.interrupt();
+      if (this.gpu != null) {
+         this.gpu.close();
+      }
 
-        int[] buf;
-        synchronized (lock) {
-            buf = spare;
-            spare = null;
-        }
-        if (buf == null || buf.length != n) buf = new int[n];
+      this.gpu = null;
+   }
 
-        byte[] yp = pic.getPlaneData(0), up = pic.getPlaneData(1), vp = pic.getPlaneData(2);
-        int ls = pic.getPlaneWidth(0), cs = pic.getPlaneWidth(1);
-        int i = 0;
-        for (int oy = 0; oy < oh; oy++) {
-            int sy = oy * step;
-            for (int ox = 0; ox < ow; ox++) {
-                int sx = ox * step;
-                int y = yp[sy * ls + sx] + 128;       // JCodec stores samples minus 128 in signed bytes
-                int d = up[(sy >> 1) * cs + (sx >> 1)]; // chroma already centred on 0
-                int e = vp[(sy >> 1) * cs + (sx >> 1)];
-                int r = y + ((359 * e) >> 8);
-                int g = y - ((88 * d + 183 * e) >> 8);
-                int b = y + ((454 * d) >> 8);
-                r = r < 0 ? 0 : Math.min(r, 255);
-                g = g < 0 ? 0 : Math.min(g, 255);
-                b = b < 0 ? 0 : Math.min(b, 255);
-                buf[i++] = 0xFF000000 | (r << 16) | (g << 8) | b;
+   private static FFmpegFrameGrabber open(Path p, int w, int h) throws Exception {
+      FFmpegFrameGrabber g = new FFmpegFrameGrabber(p.toFile());
+      g.setPixelFormat(avutil.AV_PIX_FMT_BGRA); // FFmpeg converts any source format (8/10-bit, HDR, 4:2:2 ...) for us
+      if (w > 0 && h > 0) {
+         g.setImageWidth(w);
+         g.setImageHeight(h);
+      }
+
+      g.setVideoOption("threads", "auto");
+      g.start();
+      return g;
+   }
+
+   private void run() {
+      FFmpegFrameGrabber grab = null;
+
+      try {
+         avutil.av_log_set_level(avutil.AV_LOG_ERROR);
+         grab = open(this.path, 0, 0);
+         int sw = grab.getImageWidth();
+         int sh = grab.getImageHeight();
+         if (sw <= 0 || sh <= 0) {
+            throw new IOException("no video track found in this file");
+         }
+
+         int big = Math.max(sw, sh);
+         if (big > MAX_DIM) {
+            // Big source: let FFmpeg downscale while decoding (much cheaper than converting 4K frames ourselves).
+            double k = (double)MAX_DIM / big;
+            int tw = Math.max(2, (int)Math.round(sw * k) & ~1);
+            int th = Math.max(2, (int)Math.round(sh * k) & ~1);
+            grab.stop();
+            grab.release();
+            grab = open(this.path, tw, th);
+         }
+
+         long len = grab.getLengthInTime();
+         this.duration = len > 0L ? len / 1.0E6 : 0.0;
+         double clock = 0.0;
+         long last = System.nanoTime();
+         boolean showNext = true;
+         Frame pending = null;
+         double pendingPts = 0.0;
+
+         while (!this.closed) {
+            double s = this.seekReq;
+            if (s >= 0.0) {
+               this.seekReq = -1.0;
+               double target = this.duration > 0.1 ? Math.min(s, this.duration - 0.05) : s;
+               grab.setTimestamp((long)(Math.max(0.0, target) * 1.0E6));
+               clock = s;
+               pending = null;
+               showNext = true;
+               this.eof = false;
+               last = System.nanoTime();
             }
-        }
-        synchronized (lock) {
-            if (front != null) spare = front;
-            front = buf;
-            fresh = true;
-            outW = ow;
-            outH = oh;
-        }
-    }
+
+            long now = System.nanoTime();
+            boolean playing = !this.paused && !this.suspended && !this.eof;
+            if (playing) {
+               clock += (now - last) / 1.0E9 * this.speed;
+            }
+
+            last = now;
+            if (!playing && !showNext) {
+               Thread.sleep(15L);
+            } else {
+               if (pending == null) {
+                  Frame f = grab.grabImage();
+                  if (f == null || f.image == null) {
+                     if (this.loop) {
+                        grab.setTimestamp(0L);
+                        clock = 0.0;
+                        last = System.nanoTime();
+                        showNext = true;
+                     } else {
+                        this.eof = true;
+                        this.paused = true;
+                        this.position = this.duration;
+                     }
+
+                     continue;
+                  }
+
+                  pending = f;
+                  pendingPts = f.timestamp / 1.0E6;
+               }
+
+               if (!showNext && pendingPts > clock) {
+                  Thread.sleep((long)Math.min(10.0, Math.max(1.0, (pendingPts - clock) * 1000.0 / Math.max(0.1, this.speed))));
+               } else {
+                  boolean tooLate = !showNext && clock - pendingPts > 0.2;
+                  if (!tooLate) {
+                     this.publish(pending);
+                  }
+
+                  this.position = pendingPts;
+                  pending = null;
+                  showNext = false;
+               }
+            }
+         }
+      } catch (InterruptedException var14) {
+      } catch (Throwable var15) {
+         if (!this.closed) {
+            String m = var15.getMessage();
+            this.error = "Cannot play this video: " + var15.getClass().getSimpleName() + (m == null ? "" : " - " + m);
+         }
+      } finally {
+         if (grab != null) {
+            try {
+               grab.stop();
+               grab.release();
+            } catch (Throwable ignored) {
+            }
+         }
+      }
+   }
+
+   private void publish(Frame fr) {
+      int w = fr.imageWidth;
+      int h = fr.imageHeight;
+      if (w <= 0 || h <= 0 || fr.image == null || !(fr.image[0] instanceof ByteBuffer src)) {
+         return;
+      }
+
+      int n = w * h;
+      int[] buf;
+      synchronized (this.lock) {
+         buf = this.spare;
+         this.spare = null;
+      }
+
+      if (buf == null || buf.length != n) {
+         buf = new int[n];
+      }
+
+      // BGRA bytes read as little-endian ints are exactly 0xAARRGGBB.
+      IntBuffer ib = src.duplicate().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+      int strideInts = fr.imageStride / 4;
+      for (int y = 0; y < h; y++) {
+         ib.position(y * strideInts);
+         ib.get(buf, y * w, w);
+      }
+
+      for (int i = 0; i < n; i++) {
+         buf[i] |= 0xFF000000;
+      }
+
+      synchronized (this.lock) {
+         if (this.front != null) {
+            this.spare = this.front;
+         }
+
+         this.front = buf;
+         this.fresh = true;
+         this.outW = w;
+         this.outH = h;
+      }
+   }
 }
