@@ -1,5 +1,7 @@
 name: build
 
+# Builds BOTH versions (1.21.11 and 26.2) on every push, and on demand from the Actions tab.
+# Push a tag like v1.1.0 to also publish the jars as a GitHub Release.
 on:
   push:
   pull_request:
@@ -7,25 +9,43 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false          # if one version breaks, the other still builds
+      matrix:
+        mc: ['1.21.11', '26.2']
+    defaults:
+      run:
+        working-directory: ${{ matrix.mc }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - name: setup jdk
+        uses: actions/setup-java@v5
         with:
-          distribution: temurin
-          java-version: 21
-
-      # No Gradle wrapper needed: this action installs the Gradle version we ask for.
-      - uses: gradle/actions/setup-gradle@v4
+          java-version: '25'
+          distribution: 'microsoft'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: make gradle wrapper executable
+        run: chmod +x ./gradlew
+      - name: build
+        run: ./gradlew build --stacktrace
+      - name: upload jar
+        uses: actions/upload-artifact@v7
         with:
-          gradle-version: "9.2.1"
+          name: overlay-deck-mc${{ matrix.mc }}
+          path: ${{ matrix.mc }}/build/libs/*.jar
 
-      - name: Build jar
-        run: gradle build --no-daemon
-
-      - name: Upload jar
-        uses: actions/upload-artifact@v4
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
         with:
-          name: overlay-deck-jar
-          path: build/libs/*.jar
+          path: jars
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: jars/*.jar
